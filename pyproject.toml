@@ -27,7 +27,8 @@ dev = [
     "black",
     "pre-commit",
     "jaxgl",
-    "pygame"
+    "pygame",
+    "pytest",
 ]
 
 [project.urls]
@@ -36,3 +37,6 @@ Issues = "https://github.com/MichaelTMatthews/Jax2D/Issues"
 
 [tool.setuptools.packages.find]
 include=["jax2d*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

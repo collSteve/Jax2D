@@ -16,6 +16,7 @@ from jax2d.sim_state import (
     SimState,
     RigidBody,
     Joint,
+    DistanceJoint,
     CollisionManifold,
     Thruster,
     SimParams,
@@ -25,6 +26,10 @@ from jax2d.joint import (
     apply_motor,
     resolve_joint_warm_start,
     resolve_joint,
+)
+from jax2d.distance import (
+    resolve_distance_joint,
+    resolve_distance_joint_warm_start,
 )
 from jax2d.maths import rmat, zero_to_one
 
@@ -610,6 +615,65 @@ def make_joint_resolver_fn(n_joints, static_sim_params):
     return _resolve_joints
 
 
+def make_distance_joint_warm_starting_fn(n_distance_joints):
+    """Create a function that warm-starts distance joints by re-applying accumulated impulses."""
+
+    def _resolve_dj_warm_starting(state):
+        def _apply_single_dj_ws(dj_index):
+            dj = jax.tree.map(lambda x: x[dj_index], state.distance_joint)
+            a = jax.tree.map(lambda x: x[dj.a_index], state.circle)
+            b = jax.tree.map(lambda x: x[dj.b_index], state.circle)
+
+            a_dv, b_dv = resolve_distance_joint_warm_start(a, b, dj)
+            return dj.a_index, dj.b_index, a_dv, b_dv
+
+        ai, bi, a_dv, b_dv = jax.vmap(_apply_single_dj_ws)(jnp.arange(n_distance_joints))
+
+        new_circle_vel = state.circle.velocity.at[ai].add(a_dv).at[bi].add(b_dv)
+
+        return state.replace(
+            circle=state.circle.replace(velocity=new_circle_vel),
+        )
+
+    return _resolve_dj_warm_starting
+
+
+def make_distance_joint_resolver_fn(n_distance_joints):
+    """Create a function that resolves distance joints sequentially (Gauss-Seidel)."""
+
+    def _resolve_distance_joints(state, params):
+        def _calc_single_dj(state, dj_index):
+            dj = jax.tree.map(lambda x: x[dj_index], state.distance_joint)
+            a = jax.tree.map(lambda x: x[dj.a_index], state.circle)
+            b = jax.tree.map(lambda x: x[dj.b_index], state.circle)
+
+            a_dv, b_dv, new_acc = resolve_distance_joint(a, b, dj, params)
+
+            # Update accumulated impulse
+            state = state.replace(
+                distance_joint=state.distance_joint.replace(
+                    acc_impulse=state.distance_joint.acc_impulse.at[dj_index].set(new_acc),
+                ),
+            )
+
+            # Apply velocity changes to circles
+            cv = (
+                state.circle.velocity
+                .at[dj.a_index].add(a_dv)
+                .at[dj.b_index].add(b_dv)
+            )
+            state = state.replace(
+                circle=state.circle.replace(velocity=cv),
+            )
+
+            return state, None
+
+        state, _ = jax.lax.scan(_calc_single_dj, state, xs=jnp.arange(n_distance_joints))
+        return state
+
+    return _resolve_distance_joints
+
+
 def calc_nrr(static_sim_params: StaticSimParams):
     nrr_all = static_sim_params.num_polygons * (static_sim_params.num_polygons - 1) // 2
     nrr_sf = static_sim_params.num_static_fixated_polys * (static_sim_params.num_static_fixated_polys - 1) // 2
@@ -723,6 +787,10 @@ class PhysicsEngine:
 
         # Define joint warm starting functions
         self.ws_j_fn = make_joint_warm_starting_fn(static_sim_params, static_sim_params.num_joints)
+
+        # Define distance joint resolver and warm starting functions
+        self.dj_fn = make_distance_joint_resolver_fn(static_sim_params.num_distance_joints)
+        self.ws_dj_fn = make_distance_joint_warm_starting_fn(static_sim_params.num_distance_joints)
 
     def calculate_collision_manifolds(self, state: SimState):
         def _calc_rr_manifold(rr_indexes, m_index):
@@ -870,13 +938,19 @@ class PhysicsEngine:
             state = self.ws_cr_fn(state, cr_manifolds)
             state = self.ws_cc_fn(state, cc_manifolds)
             state = self.ws_j_fn(state)
+            if self.static_sim_params.num_distance_joints > 0:
+                state = self.ws_dj_fn(state)
 
-        # Main render loop
+        # Main solver loop
         def _solver_iteration(carry, unused):
             state, rr_manifolds, cr_manifolds, cc_manifolds = carry
 
             # Joints
             state = self.j_fn(state, params)
+
+            # Distance joints (soft spring constraints)
+            if self.static_sim_params.num_distance_joints > 0:
+                state = self.dj_fn(state, params)
 
             # Collisions
             state, rr_manifolds = self.rr_fn(state, rr_manifolds, params)
@@ -1098,6 +1172,16 @@ def create_empty_sim(
         rotation=jnp.zeros(static_sim_params.num_thrusters, dtype=jnp.float32),
     )
 
+    distance_joints = DistanceJoint(
+        a_index=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.int32),
+        b_index=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.int32),
+        rest_length=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.float32),
+        hertz=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.float32),
+        damping_ratio=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.float32),
+        acc_impulse=jnp.zeros(static_sim_params.num_distance_joints, dtype=jnp.float32),
+        active=jnp.zeros(static_sim_params.num_distance_joints, dtype=bool),
+    )
+
     collision_matrix = calculate_collision_matrix(static_sim_params, joints)
 
     (
@@ -1149,6 +1233,7 @@ def create_empty_sim(
         ),
         thruster=thrusters,
         joint=joints,
+        distance_joint=distance_joints,
         collision_matrix=collision_matrix,
         acc_rr_manifolds=acc_rr_manifolds,
         acc_cr_manifolds=acc_cr_manifolds,

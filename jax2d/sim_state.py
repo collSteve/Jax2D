@@ -134,6 +134,32 @@ class Joint:
 
 
 @struct.dataclass
+class DistanceJoint:
+    """Soft distance constraint between two circles (Box2D v3 style).
+
+    Connects two circle bodies center-to-center with a spring-like constraint
+    resolved inside the Sequential Impulse solver. Uses Erin Catto's soft
+    constraint formulation (GDC 2011) for unconditional stability.
+
+    Parameters:
+        a_index: Circle index of the first body (0-based into circle array).
+        b_index: Circle index of the second body.
+        rest_length: Target distance between centers.
+        hertz: Spring oscillation frequency in Hz. Higher = stiffer.
+        damping_ratio: 0 = undamped oscillation, 1 = critically damped.
+        acc_impulse: Accumulated scalar impulse along the constraint axis (for warm-starting).
+        active: Whether this constraint is currently enforced.
+    """
+    a_index: int
+    b_index: int
+    rest_length: float
+    hertz: float
+    damping_ratio: float
+    acc_impulse: float
+    active: bool
+
+
+@struct.dataclass
 class Thruster:
     """
     Represents a thruster attached to an object, which can apply a force to the shape.
@@ -160,6 +186,7 @@ class SimState:
     polygon: RigidBody
     circle: RigidBody
     joint: Joint
+    distance_joint: DistanceJoint
     thruster: Thruster
     collision_matrix: jnp.ndarray
 
@@ -208,6 +235,7 @@ class StaticSimParams:
     num_polygons: int = 12
     num_circles: int = 12
     num_joints: int = 12
+    num_distance_joints: int = 0
     num_thrusters: int = 12
     max_polygon_vertices: int = 4
 
