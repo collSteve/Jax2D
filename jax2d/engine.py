@@ -837,16 +837,18 @@ class PhysicsEngine:
         thruster_actions = actions[self.static_sim_params.num_joints :]
 
         # Apply gravity
-        state = state.replace(
-            polygon=state.polygon.replace(
-                velocity=state.polygon.velocity + state.gravity * params.dt * (state.polygon.inverse_mass != 0)[:, None]
-            ),
-            circle=state.circle.replace(
-                velocity=state.circle.velocity + state.gravity * params.dt * (state.circle.inverse_mass != 0)[:, None],
-            ),
-        )
+        with jax.named_scope("gravity"):
+            state = state.replace(
+                polygon=state.polygon.replace(
+                    velocity=state.polygon.velocity + state.gravity * params.dt * (state.polygon.inverse_mass != 0)[:, None]
+                ),
+                circle=state.circle.replace(
+                    velocity=state.circle.velocity + state.gravity * params.dt * (state.circle.inverse_mass != 0)[:, None],
+                ),
+            )
 
-        rr_manifolds, cr_manifolds, cc_manifolds = self.calculate_collision_manifolds(state)
+        with jax.named_scope("collision_manifold_gen"):
+            rr_manifolds, cr_manifolds, cc_manifolds = self.calculate_collision_manifolds(state)
 
         def _calc_motors(revolute_joint_index):
             revolute_joint = jax.tree.map(lambda x: x[revolute_joint_index], state.joint)
@@ -930,41 +932,49 @@ class PhysicsEngine:
             )
             return state
 
-        state = calc_thrusters(state)
+        with jax.named_scope("thrusters"):
+            state = calc_thrusters(state)
 
         # Warm starting
         if self.static_sim_params.do_warm_starting:
-            state = self.ws_rr_fn(state, rr_manifolds)
-            state = self.ws_cr_fn(state, cr_manifolds)
-            state = self.ws_cc_fn(state, cc_manifolds)
-            state = self.ws_j_fn(state)
-            if self.static_sim_params.num_distance_joints > 0:
-                state = self.ws_dj_fn(state)
+            with jax.named_scope("warm_starting"):
+                state = self.ws_rr_fn(state, rr_manifolds)
+                state = self.ws_cr_fn(state, cr_manifolds)
+                state = self.ws_cc_fn(state, cc_manifolds)
+                state = self.ws_j_fn(state)
+                if self.static_sim_params.num_distance_joints > 0:
+                    state = self.ws_dj_fn(state)
 
         # Main solver loop
         def _solver_iteration(carry, unused):
             state, rr_manifolds, cr_manifolds, cc_manifolds = carry
 
             # Joints
-            state = self.j_fn(state, params)
+            with jax.named_scope("solver_joints"):
+                state = self.j_fn(state, params)
 
             # Distance joints (soft spring constraints)
             if self.static_sim_params.num_distance_joints > 0:
-                state = self.dj_fn(state, params)
+                with jax.named_scope("solver_distance_joints"):
+                    state = self.dj_fn(state, params)
 
             # Collisions
-            state, rr_manifolds = self.rr_fn(state, rr_manifolds, params)
-            state, cr_manifolds = self.cr_fn(state, cr_manifolds, params)
-            state, cc_manifolds = self.cc_fn(state, cc_manifolds, params)
+            with jax.named_scope("solver_rr_collisions"):
+                state, rr_manifolds = self.rr_fn(state, rr_manifolds, params)
+            with jax.named_scope("solver_cr_collisions"):
+                state, cr_manifolds = self.cr_fn(state, cr_manifolds, params)
+            with jax.named_scope("solver_cc_collisions"):
+                state, cc_manifolds = self.cc_fn(state, cc_manifolds, params)
 
             return (state, rr_manifolds, cr_manifolds, cc_manifolds), None
 
-        (state, rr_manifolds, cr_manifolds, cc_manifolds), _ = jax.lax.scan(
-            _solver_iteration,
-            (state, rr_manifolds, cr_manifolds, cc_manifolds),
-            None,
-            length=self.static_sim_params.num_solver_iterations,
-        )
+        with jax.named_scope("solver_loop"):
+            (state, rr_manifolds, cr_manifolds, cc_manifolds), _ = jax.lax.scan(
+                _solver_iteration,
+                (state, rr_manifolds, cr_manifolds, cc_manifolds),
+                None,
+                length=self.static_sim_params.num_solver_iterations,
+            )
 
         if self.static_sim_params.do_warm_starting:
             state = state.replace(
@@ -974,19 +984,21 @@ class PhysicsEngine:
             )
 
         # Euler step
-        state = state.replace(
-            polygon=state.polygon.replace(
-                position=state.polygon.position + state.polygon.velocity * params.dt,
-                rotation=(state.polygon.rotation + state.polygon.angular_velocity * params.dt),  # % (2 * jnp.pi),
-            ),
-            circle=state.circle.replace(
-                position=state.circle.position + state.circle.velocity * params.dt,
-                rotation=(state.circle.rotation + state.circle.angular_velocity * params.dt),  # % (2 * jnp.pi),
-            ),
-        )
+        with jax.named_scope("euler_integration"):
+            state = state.replace(
+                polygon=state.polygon.replace(
+                    position=state.polygon.position + state.polygon.velocity * params.dt,
+                    rotation=(state.polygon.rotation + state.polygon.angular_velocity * params.dt),  # % (2 * jnp.pi),
+                ),
+                circle=state.circle.replace(
+                    position=state.circle.position + state.circle.velocity * params.dt,
+                    rotation=(state.circle.rotation + state.circle.angular_velocity * params.dt),  # % (2 * jnp.pi),
+                ),
+            )
 
         # Clip fast/far objects
-        state = clip_state(state, params)
+        with jax.named_scope("clip_state"):
+            state = clip_state(state, params)
 
         def _update_thruster_relative_pos(thruster):
             parent_shape = select_shape(state, thruster.object_index, self.static_sim_params)
